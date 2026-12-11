@@ -17,6 +17,7 @@
 #include <notification/notification_messages.h>
 #include <infrared.h>
 #include <infrared_transmit.h>
+#include <toolbox/path.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -55,7 +56,6 @@ static const uint32_t seconds_values[] =
 static const uint32_t interval_values[] =
     {50, 100, 150, 200, 250, 300, 400, 500, 750, 1000, 1500, 2000, 3000, 5000, 10000};
 
-#define COUNT_OF(a) (sizeof(a) / sizeof((a)[0]))
 
 #define DEFAULT_COUNT_IDX    9 // 10 натискань
 #define DEFAULT_SECONDS_IDX  9 // 10 секунд

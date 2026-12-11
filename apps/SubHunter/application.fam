@@ -1,0 +1,13 @@
+App(
+    appid="sub_hunter",
+    name="SubHunter",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="sub_hunter_app",
+    stack_size=8 * 1024,
+    fap_category="Sub-GHz",
+    fap_icon="icon_10x10.png",
+    fap_author="Maksym Dudnyk",
+    fap_version="1.0",
+    fap_description="Hopping Sub-GHz scanner: catch signals across all frequencies, scroll the list, save or emulate.",
+    requires=["gui"],
+)

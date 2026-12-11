@@ -1,0 +1,10 @@
+App(
+    appid="hello_claude",
+    name="Hello Claude",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="hello_claude_app",
+    stack_size=2 * 1024,
+    fap_category="Tools",
+    fap_version="1.0",
+    fap_description="Test app: counter on up/down buttons",
+)

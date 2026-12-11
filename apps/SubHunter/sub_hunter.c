@@ -42,6 +42,8 @@
 #include <lib/subghz/transmitter.h>
 #include <lib/subghz/environment.h>
 #include <lib/subghz/types.h>
+#include <lib/subghz/devices/devices.h>
+#include <lib/subghz/devices/cc1101_int/cc1101_int_interconnect.h>
 
 /* The concrete protocol registry is exported by the firmware API. We declare
  * the symbol directly instead of including protocol_items.h, whose path is not
@@ -106,6 +108,7 @@ typedef struct {
     NotificationApp* notifications;
 
     /* Sub-GHz */
+    const SubGhzDevice* device;
     SubGhzEnvironment* environment;
     SubGhzReceiver* receiver;
     SubGhzWorker* worker;
@@ -161,13 +164,13 @@ static void subhunter_sanitize(const char* in, char* out, size_t out_size) {
 /* ---------- radio control (scan) ---------- */
 
 static void subhunter_radio_rx_at(SubHunter* app, uint32_t freq) {
-    furi_hal_subghz_reset();
-    furi_hal_subghz_idle();
-    furi_hal_subghz_load_preset(SUBHUNTER_PRESET);
+    subghz_devices_reset(app->device);
+    subghz_devices_idle(app->device);
+    subghz_devices_load_preset(app->device, SUBHUNTER_PRESET, NULL);
     app->current_freq = freq;
-    furi_hal_subghz_set_frequency_and_path(freq);
+    subghz_devices_set_frequency(app->device, freq);
     subghz_worker_start(app->worker);
-    furi_hal_subghz_start_async_rx(subghz_worker_rx_callback, app->worker);
+    subghz_devices_start_async_rx(app->device, subghz_worker_rx_callback, app->worker);
     app->rx_running = true;
 }
 
@@ -179,16 +182,16 @@ static void subhunter_rx_start(SubHunter* app) {
 
 static void subhunter_rx_stop(SubHunter* app) {
     if(!app->rx_running) return;
-    furi_hal_subghz_stop_async_rx();
+    subghz_devices_stop_async_rx(app->device);
     subghz_worker_stop(app->worker);
-    furi_hal_subghz_idle();
-    furi_hal_subghz_sleep();
+    subghz_devices_idle(app->device);
+    subghz_devices_sleep(app->device);
     app->rx_running = false;
 }
 
 static void subhunter_hop(SubHunter* app) {
     if(!app->rx_running) return;
-    furi_hal_subghz_stop_async_rx();
+    subghz_devices_stop_async_rx(app->device);
     subghz_worker_stop(app->worker);
     subghz_receiver_reset(app->receiver);
     app->hop_index = (app->hop_index + 1) % SUBHUNTER_HOP_COUNT;
@@ -273,19 +276,20 @@ static void subhunter_emulate(SubHunter* app, SubHunterItem* item) {
         if(tx) {
             flipper_format_rewind(ff);
             if(subghz_transmitter_deserialize(tx, ff) == SubGhzProtocolStatusOk) {
-                furi_hal_subghz_reset();
-                furi_hal_subghz_idle();
-                furi_hal_subghz_load_preset(SUBHUNTER_PRESET);
-                furi_hal_subghz_set_frequency_and_path(item->frequency);
+                subghz_devices_reset(app->device);
+                subghz_devices_idle(app->device);
+                subghz_devices_load_preset(app->device, SUBHUNTER_PRESET, NULL);
+                subghz_devices_set_frequency(app->device, item->frequency);
 
-                furi_hal_subghz_start_async_tx(subghz_transmitter_yield, tx);
-                while(!furi_hal_subghz_is_async_tx_complete()) {
-                    furi_delay_ms(15);
+                if(subghz_devices_start_async_tx(app->device, subghz_transmitter_yield, tx)) {
+                    while(!subghz_devices_is_async_complete_tx(app->device)) {
+                        furi_delay_ms(15);
+                    }
+                    subghz_devices_stop_async_tx(app->device);
+                    ok = true;
                 }
-                furi_hal_subghz_stop_async_tx();
-                furi_hal_subghz_idle();
-                furi_hal_subghz_sleep();
-                ok = true;
+                subghz_devices_idle(app->device);
+                subghz_devices_sleep(app->device);
             }
             subghz_transmitter_free(tx);
         }
@@ -557,6 +561,12 @@ static SubHunter* subhunter_alloc(void) {
     app->running = true;
     app->state = SubHunterStateScan;
 
+    /* Sub-GHz radio device (internal CC1101) via the devices API */
+    subghz_devices_init();
+    app->device = subghz_devices_get_by_name(SUBGHZ_DEVICE_CC1101_INT_NAME);
+    subghz_devices_begin(app->device);
+    subghz_devices_idle(app->device);
+
     /* Sub-GHz environment + protocol registry */
     app->environment = subghz_environment_alloc();
     subghz_environment_set_protocol_registry(app->environment, &subghz_protocol_registry);
@@ -591,6 +601,10 @@ static SubHunter* subhunter_alloc(void) {
 
 static void subhunter_free(SubHunter* app) {
     subhunter_leave_scan(app);
+
+    subghz_devices_sleep(app->device);
+    subghz_devices_end(app->device);
+    subghz_devices_deinit();
 
     furi_timer_free(app->timer);
 
@@ -636,7 +650,7 @@ int32_t sub_hunter_app(void* p) {
 
         if(event.type == SubHunterEventHop) {
             if(app->state == SubHunterStateScan && app->rx_running) {
-                app->rssi = furi_hal_subghz_get_rssi();
+                app->rssi = subghz_devices_get_rssi(app->device);
                 subhunter_hop(app);
             }
         } else if(event.type == SubHunterEventInput) {

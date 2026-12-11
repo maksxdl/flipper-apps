@@ -1,0 +1,13 @@
+App(
+    appid="radio_fox",
+    name="RadioFox",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="radio_fox_app",
+    stack_size=4 * 1024,
+    fap_category="Sub-GHz",
+    fap_icon="icon_10x10.png",
+    fap_author="Maksym Dudnyk",
+    fap_version="1.0",
+    fap_description="Fox hunt: find a Sub-GHz transmitter by signal strength, with meter, graph, trend and beeper.",
+    requires=["gui"],
+)

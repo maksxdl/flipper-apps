@@ -1,0 +1,13 @@
+App(
+    appid="radio_lab",
+    name="Radio Lab",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="radio_lab_app",
+    stack_size=4 * 1024,
+    fap_category="Sub-GHz",
+    fap_icon="icon_10x10.png",
+    fap_author="Maksym Dudnyk",
+    fap_version="1.0",
+    fap_description="Pocket radio course: 8 lessons with animations, quizzes and a live Sub-GHz scope.",
+    requires=["gui", "storage"],
+)

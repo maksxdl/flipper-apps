@@ -1,0 +1,13 @@
+App(
+    appid="key_check",
+    name="KeyCheck",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="key_check_app",
+    stack_size=8 * 1024,
+    fap_category="Sub-GHz",
+    fap_icon="icon_10x10.png",
+    fap_author="Maksym Dudnyk",
+    fap_version="1.0",
+    fap_description="Check your own remote: two presses tell if it sends a fixed code (replayable) or a rolling code.",
+    requires=["gui", "storage"],
+)

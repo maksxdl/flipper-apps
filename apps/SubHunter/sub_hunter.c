@@ -42,7 +42,11 @@
 #include <lib/subghz/transmitter.h>
 #include <lib/subghz/environment.h>
 #include <lib/subghz/types.h>
-#include <lib/subghz/protocols/protocol_items.h>
+
+/* The concrete protocol registry is exported by the firmware API. We declare
+ * the symbol directly instead of including protocol_items.h, whose path is not
+ * exposed in the ufbt/Momentum app SDK. The type comes from environment.h. */
+extern const SubGhzProtocolRegistry subghz_protocol_registry;
 
 #define SUBHUNTER_MAX_ITEMS 64
 #define SUBHUNTER_HOP_MS 300
@@ -555,20 +559,11 @@ static SubHunter* subhunter_alloc(void) {
 
     /* Sub-GHz environment + protocol registry */
     app->environment = subghz_environment_alloc();
-    subghz_environment_set_protocol_registry(
-        app->environment, (void*)&subghz_protocol_registry);
-
-    /* ADJUST: these rainbow-table / keystore setters help decode Keeloq,
-     * CAME Atomo, Nice Flor-S, Alutech. If any symbol is missing on your
-     * firmware, comment that line out - decoding of simpler protocols still
-     * works without them. Files live in /ext/subghz/assets on the SD card. */
-    subghz_environment_load_keystore(app->environment, "/ext/subghz/assets/keeloq_mfcodes");
-    subghz_environment_set_came_atomo_rainbow_table_file_name(
-        app->environment, "/ext/subghz/assets/came_atomo");
-    subghz_environment_set_nice_flor_s_rainbow_table_file_name(
-        app->environment, "/ext/subghz/assets/nice_flor_s");
-    subghz_environment_set_alutech_at_4n_rainbow_table_file_name(
-        app->environment, "/ext/subghz/assets/alutech_at_4n");
+    subghz_environment_set_protocol_registry(app->environment, &subghz_protocol_registry);
+    /* No keystore / rainbow tables are loaded, to stay portable across firmware
+     * versions. Fixed-code OOK remotes decode fine without them. To add Keeloq /
+     * CAME Atomo / Nice Flor-S decoding later, load the keystore and rainbow
+     * tables here (setter names vary by firmware). */
 
     app->receiver = subghz_receiver_alloc_init(app->environment);
     subghz_receiver_set_filter(app->receiver, SubGhzProtocolFlag_Decodable);

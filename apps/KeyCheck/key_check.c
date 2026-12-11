@@ -372,7 +372,7 @@ static void kc_hist_save(KeyCheck* app) {
     storage_common_mkdir(storage, KC_DIR);
     File* file = storage_file_alloc(storage);
     if(storage_file_open(file, KC_FILE, FSAM_WRITE, FSOM_OPEN_APPEND)) {
-        char line[160];
+        char line[200];
         int n = snprintf(
             line,
             sizeof(line),
@@ -539,14 +539,14 @@ static void kc_draw_listen(Canvas* canvas, KeyCheck* app, int step) {
     }
 
     kc_freq_str(app->cur_freq, buf, sizeof(buf));
-    char line[40];
-    snprintf(line, sizeof(line), "%s MHz %s", buf, app->hopping ? "(hopping)" : "");
-    canvas_draw_str(canvas, 40, 52, line);
+    char line[64];
+    snprintf(line, sizeof(line), "%s %s", buf, app->hopping ? "auto" : "MHz");
+    canvas_draw_str(canvas, 40, 50, line);
     elements_button_left(canvas, "Cancel");
 }
 
 static void kc_draw_got1(Canvas* canvas, KeyCheck* app) {
-    char buf[40];
+    char buf[96];
     char f[16];
     kc_header_wh(canvas, art_check, ART_CHECK_W, ART_CHECK_H, "Got press 1");
     canvas_set_font(canvas, FontSecondary);
@@ -558,7 +558,7 @@ static void kc_draw_got1(Canvas* canvas, KeyCheck* app) {
 }
 
 static void kc_draw_result(Canvas* canvas, KeyCheck* app) {
-    char buf[48];
+    char buf[96];
     char f[16];
     if(app->details) {
         kc_header(canvas, art_list, "Details");
@@ -613,7 +613,7 @@ static void kc_draw_result(Canvas* canvas, KeyCheck* app) {
 }
 
 static void kc_draw_history(Canvas* canvas, KeyCheck* app) {
-    char buf[48];
+    char buf[96];
     char f[16];
     kc_header(canvas, art_list, "History");
     canvas_set_font(canvas, FontSecondary);

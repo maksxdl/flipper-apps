@@ -1,0 +1,49 @@
+name: Build Flipper apps (Momentum)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Momentum channel: release або dev"
+        default: release
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ufbt and Momentum SDK
+        run: |
+          pip install --upgrade ufbt
+          ufbt update --index-url=https://up.momentum-fw.dev/firmware/directory.json --channel=${{ github.event.inputs.channel || 'release' }}
+
+      - name: Build every app in apps/
+        run: |
+          mkdir -p out
+          for d in apps/*/; do
+            echo "=== $d"
+            (cd "$d" && ufbt)
+            cp "$d"dist/*.fap out/
+          done
+          python tools/catalog.py out
+          ls -l out
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: |
+            out/*.fap
+            out/catalog.json
+          make_latest: true

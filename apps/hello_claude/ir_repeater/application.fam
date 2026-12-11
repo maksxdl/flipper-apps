@@ -1,0 +1,11 @@
+App(
+    appid="ir_repeater",
+    name="IR Repeater",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="ir_repeater_app",
+    requires=["gui", "dialogs", "storage", "notification"],
+    stack_size=4 * 1024,
+    fap_category="Infrared",
+    fap_version="1.0",
+    fap_description="Repeat a saved IR signal as separate presses, by count or by time",
+)

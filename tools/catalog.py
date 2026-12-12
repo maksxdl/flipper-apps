@@ -20,8 +20,19 @@ out_dir = sys.argv[1] if len(sys.argv) > 1 else "out"
 catalog = []
 for fam in sorted(glob.glob("apps/*/application.fam")):
     apps.clear()
-    with open(fam, encoding="utf-8") as f:
-        exec(f.read(), {"App": App, "FlipperAppType": _AppType()})
+    # Деякі fam (напр. ProtoPirate) читають defines.h через app_manifest_path
+    # і виконують власну логіку, тож даємо цю змінну й не валимо збірку,
+    # якщо конкретний fam не вдалося прочитати.
+    try:
+        with open(fam, encoding="utf-8") as f:
+            exec(f.read(), {
+                "App": App,
+                "FlipperAppType": _AppType(),
+                "app_manifest_path": os.path.abspath(fam),
+            })
+    except Exception as e:
+        print(f"пропускаю {fam}: {e}", file=sys.stderr)
+        continue
     for a in apps:
         file = a["appid"] + ".fap"
         if not os.path.exists(os.path.join(out_dir, file)):

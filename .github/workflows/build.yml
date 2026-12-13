@@ -33,6 +33,9 @@ jobs:
           for d in apps/*/; do
             echo "=== $d"
             (cd "$d" && ufbt)
+            if [ -f "$d"postbuild.sh ]; then
+              bash "$d"postbuild.sh "$d"dist/*.fap
+            fi
             cp "$d"dist/*.fap out/
           done
           python tools/catalog.py out

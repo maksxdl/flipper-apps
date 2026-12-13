@@ -1,0 +1,11 @@
+App(
+    appid="ble_storm",
+    name="BLE Storm",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="ble_storm_app",
+    stack_size=3 * 1024,
+    requires=["gui", "notification"],
+    fap_private_libs=[Lib("ble_glue")],
+    fap_category="Bluetooth",
+    fap_icon="icon.png",
+)

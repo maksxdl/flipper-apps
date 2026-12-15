@@ -1,0 +1,13 @@
+App(
+    appid="flip_terminal",
+    name="Terminal",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="flip_terminal_app",
+    stack_size=8 * 1024,
+    fap_category="Tools",
+    fap_icon="icon_10x10.png",
+    fap_author="Maksym Dudnyk",
+    fap_version="1.0",
+    fap_description="Linux-like shell on the Flipper: files, GPIO, ADC, PWM, I2C, UART, IR, Sub-GHz RSSI, LED, scripts.",
+    requires=["gui", "storage", "notification", "power"],
+)

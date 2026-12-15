@@ -12,6 +12,11 @@
 #include <expansion/expansion.h>
 #include <infrared.h>
 #include <infrared_transmit.h>
+#include <furi_hal_infrared.h>
+#include <furi_hal_spi.h>
+#include <furi_hal_rfid.h>
+#include <furi_hal_bt.h>
+#include <one_wire/one_wire_host.h>
 #include <lib/subghz/devices/cc1101_configs.h>
 #include <toolbox/version.h>
 
@@ -87,6 +92,7 @@ typedef struct {
     File* redirect;
     int sh_depth;
     bool gpio_user_mode[32];
+    bool rfid_on;
 } Term;
 
 static Term* T;
@@ -180,17 +186,29 @@ static void term_status(const char* msg, uint32_t ms) {
 /* Keyboard                                                            */
 /* ------------------------------------------------------------------ */
 
-#define KB_COLS 13
-#define KB_W    9
-#define KB_X0   6
-#define KB_Y0   32
-#define KB_H    8
+// QWERTY layout. Rows have different lengths, so navigation clamps the
+// column to the current row. Row 4 (KB_SPECIAL_ROW) holds the control keys.
+#define KB_ROWS        4
+#define KB_SPECIAL_ROW KB_ROWS
+#define KB_KEY_W       12
+#define KB_RH          7
+#define KB_Y0          29
+#define KB_H           KB_RH
 
-static const char* const KB[3][3] = {
-    {"abcdefghijklm", "nopqrstuvwxyz", "0123456789-./"},
-    {"ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "0123456789_:,"},
-    {"!@#$%^&*()_=+", "[]{}<>|\\;:'\"`", "~?,0123456789"},
+static const char* const KB[3][KB_ROWS] = {
+    {"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"},
+    {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"},
+    {"~!@#$%^&*(", ")-_=+[]{};", ":'\",.<>/?\\", "|`"},
 };
+
+static int kb_row_len(int r) {
+    return (int)strlen(KB[0][r]);
+}
+
+// x of the first key in a row so the row is centred on the 128px screen.
+static int kb_row_x0(int r) {
+    return (128 - kb_row_len(r) * KB_KEY_W) / 2;
+}
 
 typedef enum {
     SkShift,
@@ -303,32 +321,41 @@ static int draw_output(Canvas* canvas, int rows) {
 static void draw_keyboard(Canvas* canvas) {
     canvas_set_custom_u8g2_font(canvas, term_u8g2_font_4x6_tr);
     canvas_draw_line(canvas, 0, KB_Y0 - 1, 127, KB_Y0 - 1);
-    for(int r = 0; r < 3; r++) {
-        for(int c = 0; c < KB_COLS; c++) {
-            int x = KB_X0 + c * KB_W;
-            int y = KB_Y0 + r * KB_H;
+    for(int r = 0; r < KB_ROWS; r++) {
+        int len = kb_row_len(r);
+        int x0 = kb_row_x0(r);
+        int y = KB_Y0 + r * KB_RH;
+        for(int c = 0; c < len; c++) {
+            int x = x0 + c * KB_KEY_W;
             bool sel = (T->krow == r && T->kcol == c);
             char s[2] = {KB[T->klayer][r][c], 0};
             if(sel) {
-                canvas_draw_box(canvas, x, y, KB_W, KB_H);
+                canvas_draw_box(canvas, x, y, KB_KEY_W, KB_RH);
                 canvas_set_color(canvas, ColorWhite);
             }
-            canvas_draw_str(canvas, x + 3, y + 6, s);
+            canvas_draw_str(canvas, x + (KB_KEY_W - 4) / 2, y + 6, s);
             canvas_set_color(canvas, ColorBlack);
         }
     }
-    int y = KB_Y0 + 3 * KB_H;
-    int sel_key = T->krow == 3 ? sk_at(T->kcol) : -1;
+    // special-key row spans the whole width
+    int total = 0;
+    for(int i = 0; i < SkCount; i++)
+        total += SK_W[i];
+    int unit = 128 / total;
+    int y = KB_Y0 + KB_ROWS * KB_RH;
+    int h = 64 - y;
+    int sel_key = T->krow == KB_SPECIAL_ROW ? sk_at(T->kcol) : -1;
     for(int i = 0; i < SkCount; i++) {
-        int x = KB_X0 + sk_start(i) * KB_W;
-        int w = SK_W[i] * KB_W;
+        int x = sk_start(i) * unit;
+        int w = SK_W[i] * unit;
+        if(i == SkCount - 1) w = 128 - x;
         const char* lbl = sk_label(i);
         int tx = x + (w - (int)strlen(lbl) * 4) / 2;
         if(i == sel_key) {
-            canvas_draw_box(canvas, x, y, w, KB_H);
+            canvas_draw_box(canvas, x, y, w, h);
             canvas_set_color(canvas, ColorWhite);
         } else {
-            canvas_draw_frame(canvas, x, y, w, KB_H);
+            canvas_draw_frame(canvas, x, y, w, h);
         }
         canvas_draw_str(canvas, tx, y + 6, lbl);
         canvas_set_color(canvas, ColorBlack);
@@ -368,7 +395,18 @@ static const MenuItem MENU[] = {
     {"uart tx 115200 hello", false},
     {"ir list", true},
     {"ir NEC 0x04 0x08", false},
+    {"irrx", true},
     {"rssi 433.92", false},
+    {"rfid detect", true},
+    {"rfid on", true},
+    {"rfid off", true},
+    {"spi subghz 0xB1 0x00", false},
+    {"cc1101 0x31", false},
+    {"nfcreg 0x3f", false},
+    {"charger 0x00", false},
+    {"gauge 0x08", false},
+    {"bt", true},
+    {"backlight 255", false},
     {"led 0 0 255", false},
     {"led off", true},
     {"vibro 200", false},
@@ -1736,6 +1774,245 @@ static void cmd_beep(int argc, char** argv) {
     }
 }
 
+/* ---------- raw buses & internal chips ---------- */
+
+static int parse_bytes(int argc, char** argv, int start, uint8_t* buf, int max) {
+    int n = 0;
+    for(int i = start; i < argc && n < max; i++) {
+        const char* s = argv[i];
+        if(s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+        buf[n++] = (uint8_t)strtoul(s, NULL, 16);
+    }
+    return n;
+}
+
+static void print_hex(const uint8_t* b, int n) {
+    char line[64];
+    int p = 0;
+    for(int i = 0; i < n; i++) {
+        p += snprintf(line + p, sizeof(line) - p, "%02X ", b[i]);
+        if((i + 1) % 8 == 0 || i == n - 1) {
+            term_write(line);
+            p = 0;
+        }
+    }
+}
+
+static const FuriHalSpiBusHandle* spi_bus(const char* name) {
+    if(streq(name, "ext") || streq(name, "external")) return &furi_hal_spi_bus_handle_external;
+    if(streq(name, "subghz") || streq(name, "radio")) return &furi_hal_spi_bus_handle_subghz;
+    if(streq(name, "nfc")) return &furi_hal_spi_bus_handle_nfc;
+    if(streq(name, "display")) return &furi_hal_spi_bus_handle_display;
+    return NULL;
+}
+
+static void cmd_spi(int argc, char** argv) {
+    if(argc < 3) {
+        term_write("spi <bus> <hex...>");
+        term_write("bus: ext subghz nfc display");
+        term_write("ext pins: 2=MOSI 3=MISO 5=SCK");
+        term_write("sends bytes, prints what comes back");
+        return;
+    }
+    const FuriHalSpiBusHandle* h = spi_bus(argv[1]);
+    if(!h) {
+        term_write("unknown bus (ext subghz nfc display)");
+        return;
+    }
+    uint8_t tx[32], rx[32];
+    int n = parse_bytes(argc, argv, 2, tx, sizeof(tx));
+    memset(rx, 0, sizeof(rx));
+    furi_hal_spi_acquire(h);
+    bool ok = furi_hal_spi_bus_trx(h, tx, rx, n, 1000);
+    furi_hal_spi_release(h);
+    if(!ok) {
+        term_write("spi: transfer failed");
+        return;
+    }
+    print_hex(rx, n);
+}
+
+// CC1101 = the built-in Sub-GHz radio. Raw register access.
+static uint8_t cc1101_rw(uint8_t header, uint8_t data) {
+    const FuriHalSpiBusHandle* h = &furi_hal_spi_bus_handle_subghz;
+    uint8_t tx[2] = {header, data}, rx[2] = {0, 0};
+    furi_hal_spi_acquire(h);
+    furi_hal_spi_bus_trx(h, tx, rx, 2, 1000);
+    furi_hal_spi_release(h);
+    return rx[1];
+}
+
+static void cmd_cc1101(int argc, char** argv) {
+    if(argc < 2) {
+        term_write("cc1101 <reg> [val]   (hex)");
+        term_write("raw CC1101 register r/w");
+        term_write("0x30 PARTNUM 0x31 VERSION");
+        return;
+    }
+    uint8_t reg = (uint8_t)strtoul(argv[1], NULL, 0);
+    if(argc >= 3) {
+        uint8_t val = (uint8_t)strtoul(argv[2], NULL, 0);
+        cc1101_rw(reg & 0x3F, val);
+        term_printf("CC1101[0x%02X] <- 0x%02X", reg, val);
+    } else {
+        uint8_t header = reg | 0x80; // read bit
+        if(reg >= 0x30 && reg <= 0x3D) header |= 0x40; // status regs: burst
+        uint8_t val = cc1101_rw(header, 0);
+        term_printf("CC1101[0x%02X] = 0x%02X", reg, val);
+    }
+}
+
+// NFC chip ST25R3916: raw space-A register access (0x00-0x3F).
+static void cmd_nfcreg(int argc, char** argv) {
+    if(argc < 2) {
+        term_write("nfcreg <reg> [val]   (hex)");
+        term_write("raw ST25R3916 register r/w");
+        return;
+    }
+    const FuriHalSpiBusHandle* h = &furi_hal_spi_bus_handle_nfc;
+    uint8_t reg = (uint8_t)strtoul(argv[1], NULL, 0) & 0x3F;
+    uint8_t tx[2], rx[2] = {0, 0};
+    furi_hal_spi_acquire(h);
+    if(argc >= 3) {
+        uint8_t val = (uint8_t)strtoul(argv[2], NULL, 0);
+        tx[0] = 0x00 | reg; // register write mode
+        tx[1] = val;
+        furi_hal_spi_bus_trx(h, tx, rx, 2, 1000);
+        furi_hal_spi_release(h);
+        term_printf("NFC[0x%02X] <- 0x%02X", reg, val);
+    } else {
+        tx[0] = 0x40 | reg; // register read mode
+        tx[1] = 0;
+        furi_hal_spi_bus_trx(h, tx, rx, 2, 1000);
+        furi_hal_spi_release(h);
+        term_printf("NFC[0x%02X] = 0x%02X", reg, rx[1]);
+    }
+}
+
+// Internal power I2C bus: charger (bq25896 @0x6B) and gauge (bq27220 @0x55).
+static void pmu_reg(int argc, char** argv, uint8_t addr7, const char* who) {
+    if(argc < 2) {
+        term_printf("%s <reg> [val]   (hex)", argv[0]);
+        return;
+    }
+    const FuriHalI2cBusHandle* bus = &furi_hal_i2c_handle_power;
+    uint8_t reg = (uint8_t)strtoul(argv[1], NULL, 0);
+    furi_hal_i2c_acquire(bus);
+    if(argc >= 3) {
+        uint8_t val = (uint8_t)strtoul(argv[2], NULL, 0);
+        bool ok = furi_hal_i2c_write_reg_8(bus, addr7 << 1, reg, val, 50);
+        furi_hal_i2c_release(bus);
+        term_printf("%s[0x%02X] <- 0x%02X %s", who, reg, val, ok ? "" : "(fail)");
+    } else {
+        uint8_t val = 0;
+        bool ok = furi_hal_i2c_read_reg_8(bus, addr7 << 1, reg, &val, 50);
+        furi_hal_i2c_release(bus);
+        if(ok)
+            term_printf("%s[0x%02X] = 0x%02X", who, reg, val);
+        else
+            term_printf("%s: no answer", who);
+    }
+}
+
+static void cmd_charger(int argc, char** argv) {
+    pmu_reg(argc, argv, 0x6B, "CHG");
+}
+
+static void cmd_gauge(int argc, char** argv) {
+    pmu_reg(argc, argv, 0x55, "GAUGE");
+}
+
+// 125 kHz RFID: manual control of the LF field.
+static void cmd_rfid(int argc, char** argv) {
+    if(argc < 2) {
+        term_write("rfid on [freq] [duty]");
+        term_write("rfid off");
+        term_write("rfid detect  (reader near?)");
+        return;
+    }
+    if(streq(argv[1], "on")) {
+        float freq = argc > 2 ? (float)num(argv[2]) : 125000.0f;
+        float duty = argc > 3 ? (float)num(argv[3]) / 100.0f : 0.5f;
+        furi_hal_rfid_pins_reset();
+        furi_hal_rfid_tim_read_start(freq, duty);
+        T->rfid_on = true;
+        term_printf("LF field ON %.0f Hz", (double)freq);
+    } else if(streq(argv[1], "off")) {
+        furi_hal_rfid_tim_read_stop();
+        furi_hal_rfid_pins_reset();
+        T->rfid_on = false;
+        term_write("LF field off");
+    } else if(streq(argv[1], "detect")) {
+        furi_hal_rfid_field_detect_start();
+        term_poll(100);
+        uint32_t f = 0;
+        bool p = furi_hal_rfid_field_is_present(&f);
+        furi_hal_rfid_field_detect_stop();
+        if(p)
+            term_printf("external field: %lu Hz", (unsigned long)f);
+        else
+            term_write("no external field");
+    } else {
+        term_write("usage: rfid on|off|detect");
+    }
+}
+
+// Infrared receive: print raw edge timings until Back.
+static volatile FuriStreamBuffer* ir_stream;
+static void ir_capture_cb(void* ctx, bool level, uint32_t duration) {
+    UNUSED(ctx);
+    uint32_t v = (duration << 1) | (level ? 1 : 0);
+    furi_stream_buffer_send((FuriStreamBuffer*)ir_stream, &v, sizeof(v), 0);
+}
+
+static void cmd_irrx(int argc, char** argv) {
+    UNUSED(argc);
+    UNUSED(argv);
+    if(furi_hal_infrared_is_busy()) {
+        term_write("ir: busy");
+        return;
+    }
+    FuriStreamBuffer* sb = furi_stream_buffer_alloc(256 * sizeof(uint32_t), sizeof(uint32_t));
+    ir_stream = sb;
+    furi_hal_infrared_async_rx_set_capture_isr_callback(ir_capture_cb, NULL);
+    furi_hal_infrared_async_rx_set_timeout(15000);
+    furi_hal_infrared_async_rx_start();
+    term_write("IR RX: point a remote, Back=stop");
+    char line[COLS_MAX + 1];
+    int n = 0;
+    while(!term_poll(0)) {
+        uint32_t v;
+        if(furi_stream_buffer_receive(sb, &v, sizeof(v), 30) == sizeof(v)) {
+            n += snprintf(
+                line + n, sizeof(line) - n, "%c%lu ", (v & 1) ? '+' : '-', (unsigned long)(v >> 1));
+            if(n > term_cols() - 7) {
+                term_write(line);
+                n = 0;
+            }
+        }
+    }
+    if(n) term_write(line);
+    furi_hal_infrared_async_rx_stop();
+    ir_stream = NULL;
+    furi_stream_buffer_free(sb);
+}
+
+static void cmd_bt(int argc, char** argv) {
+    UNUSED(argc);
+    UNUSED(argv);
+    term_printf("bt active: %s", furi_hal_bt_is_active() ? "yes" : "no");
+    term_printf("rssi: %.0f dBm", (double)furi_hal_bt_get_rssi());
+    term_printf("tx packets: %lu", (unsigned long)furi_hal_bt_get_transmitted_packets());
+    const uint8_t* m = furi_hal_version_get_ble_mac();
+    term_printf("mac: %02X:%02X:%02X:%02X:%02X:%02X", m[5], m[4], m[3], m[2], m[1], m[0]);
+}
+
+static void cmd_backlight(int argc, char** argv) {
+    uint8_t v = argc > 1 ? num(argv[1]) : 255;
+    furi_hal_light_set(LightBacklight, v);
+    term_printf("backlight: %u", v);
+}
+
 /* ---------- table ---------- */
 
 static const Cmd CMDS[] = {
@@ -1777,8 +2054,17 @@ static const Cmd CMDS[] = {
     {"i2c", cmd_i2c, "i2c scan|read|write", "I2C bus pins 15/16"},
     {"uart", cmd_uart, "uart [hex|tx] [baud] [text]", "serial pins 13/14"},
     {"ir", cmd_ir, "ir <proto> <addr> <cmd> [n]", "send infrared"},
+    {"irrx", cmd_irrx, "irrx", "receive raw IR timings"},
     {"rssi", cmd_rssi, "rssi <MHz>", "Sub-GHz signal level"},
+    {"rfid", cmd_rfid, "rfid on|off|detect", "125kHz LF field control"},
+    {"spi", cmd_spi, "spi <bus> <hex...>", "raw SPI (ext/subghz/nfc/display)"},
+    {"cc1101", cmd_cc1101, "cc1101 <reg> [val]", "raw Sub-GHz radio register"},
+    {"nfcreg", cmd_nfcreg, "nfcreg <reg> [val]", "raw NFC chip register"},
+    {"charger", cmd_charger, "charger <reg> [val]", "charger IC register (bq25896)"},
+    {"gauge", cmd_gauge, "gauge <reg> [val]", "fuel gauge register (bq27220)"},
+    {"bt", cmd_bt, "bt", "Bluetooth state & RSSI"},
     {"led", cmd_led, "led <r> <g> <b> | off", "RGB LED"},
+    {"backlight", cmd_backlight, "backlight [0-255]", "screen backlight"},
     {"vibro", cmd_vibro, "vibro [ms]", "vibration"},
     {"beep", cmd_beep, "beep [hz] [ms] [vol]", "speaker tone"},
 };
@@ -2022,16 +2308,18 @@ static void kbd_tab(void) {
 
 static void kbd_move(int dr, int dc) {
     if(dr) {
-        int old = T->krow;
-        T->krow = (T->krow + 4 + dr) % 4;
-        if(T->krow == 3)
+        T->krow = (T->krow + (KB_ROWS + 1) + dr) % (KB_ROWS + 1);
+        if(T->krow < KB_ROWS) {
+            int len = kb_row_len(T->krow);
+            if(T->kcol >= len) T->kcol = len - 1;
+        } else {
             T->kcol = sk_start(sk_at(T->kcol));
-        else if(old == 3)
-            T->kcol = sk_start(sk_at(T->kcol));
+        }
     }
     if(dc) {
-        if(T->krow < 3) {
-            T->kcol = (T->kcol + KB_COLS + dc) % KB_COLS;
+        if(T->krow < KB_ROWS) {
+            int len = kb_row_len(T->krow);
+            T->kcol = (T->kcol + len + dc) % len;
         } else {
             int k = (sk_at(T->kcol) + SkCount + dc) % SkCount;
             T->kcol = sk_start(k);
@@ -2041,7 +2329,7 @@ static void kbd_move(int dr, int dc) {
 
 // Returns ActExec when Enter was pressed and the line is ready in exec_buf.
 static Action kbd_press(bool lng) {
-    if(T->krow < 3) {
+    if(T->krow < KB_ROWS) {
         char c = KB[T->klayer][T->krow][T->kcol];
         if(lng && islower((unsigned char)c)) c = toupper((unsigned char)c);
         input_add(c);
@@ -2106,7 +2394,9 @@ static Action handle_event(InputEvent* ev) {
                 act = kbd_press(false);
             else if(ev->type == InputTypeLong)
                 act = kbd_press(true);
-            else if(ev->type == InputTypeRepeat && T->krow == 3 && sk_at(T->kcol) == SkDel)
+            else if(
+                ev->type == InputTypeRepeat && T->krow == KB_SPECIAL_ROW &&
+                sk_at(T->kcol) == SkDel)
                 act = kbd_press(false);
             break;
         case InputKeyBack:
@@ -2249,6 +2539,10 @@ int32_t flip_terminal_app(void* p) {
         furi_hal_pwm_stop(FuriHalPwmOutputIdTim1PA7);
     if(furi_hal_pwm_is_running(FuriHalPwmOutputIdLptim2PA4))
         furi_hal_pwm_stop(FuriHalPwmOutputIdLptim2PA4);
+    if(T->rfid_on) {
+        furi_hal_rfid_tim_read_stop();
+        furi_hal_rfid_pins_reset();
+    }
     furi_hal_light_set(LightRed | LightGreen | LightBlue, 0);
 
     gui_remove_view_port(T->gui, T->vp);

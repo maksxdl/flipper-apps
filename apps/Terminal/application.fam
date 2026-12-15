@@ -8,6 +8,6 @@ App(
     fap_icon="icon_10x10.png",
     fap_author="Maksym Dudnyk",
     fap_version="1.0",
-    fap_description="Linux-like shell on the Flipper: files, GPIO, ADC, PWM, I2C, UART, IR, Sub-GHz RSSI, LED, scripts.",
+    fap_description="Linux-like shell with QWERTY keyboard: files plus manual control of all built-in hardware - GPIO, ADC, PWM, I2C, UART, SPI, IR tx/rx, Sub-GHz, RFID, NFC and charger registers, LED, scripts.",
     requires=["gui", "storage", "notification", "power"],
 )

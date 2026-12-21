@@ -95,8 +95,8 @@ static void render(Viewer* app) {
 
     int dw, dh; /* size of the picture on screen */
     if(app->zoom) {
-        dw = im->w < 128 ? im->w * 2 : (im->w > 128 ? 128 : im->w);
-        dh = im->w < 128 ? im->h * 2 : (im->h > 64 ? 64 : im->h);
+        dw = im->w <= 128 ? im->w * 2 : (128);
+        dh = im->w <= 128 ? im->h * 2 : (im->h > 64 ? 64 : im->h);
         if(dw > 128) dw = 128;
         if(dh > 64) dh = 64;
     } else {
@@ -124,7 +124,7 @@ static void render(Viewer* app) {
         for(int x = 0; x < dw; x++) {
             int v;
             if(app->zoom) {
-                int scale = im->w < 128 ? 2 : 1;
+                int scale = im->w <= 128 ? 2 : 1;
                 int sx = app->pan_x + x / scale;
                 int sy = app->pan_y + y / scale;
                 if(sx >= im->w) sx = im->w - 1;
@@ -169,8 +169,8 @@ static void render(Viewer* app) {
 }
 
 static void clamp_pan(Viewer* app) {
-    int view_w = app->image.w < 128 ? 64 : 128;
-    int view_h = app->image.w < 128 ? 32 : 64;
+    int view_w = app->image.w <= 128 ? 64 : 128;
+    int view_h = app->image.w <= 128 ? 32 : 64;
     int max_x = app->image.w - view_w, max_y = app->image.h - view_h;
     if(app->pan_x > max_x) app->pan_x = max_x;
     if(app->pan_y > max_y) app->pan_y = max_y;
@@ -296,8 +296,8 @@ static void view_loop(Viewer* app) {
         furi_mutex_acquire(app->mutex, FuriWaitForever);
         if(in.key == InputKeyOk && press) {
             app->zoom = !app->zoom;
-            app->pan_x = app->image.w / 2 - (app->image.w < 128 ? 32 : 64);
-            app->pan_y = app->image.h / 2 - (app->image.w < 128 ? 16 : 32);
+            app->pan_x = app->image.w / 2 - (app->image.w <= 128 ? 32 : 64);
+            app->pan_y = app->image.h / 2 - (app->image.w <= 128 ? 16 : 32);
             clamp_pan(app);
             show_hint(app, app->zoom ? "Zoom" : "Fit");
             render(app);

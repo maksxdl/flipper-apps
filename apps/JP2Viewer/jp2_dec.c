@@ -888,9 +888,32 @@ static void synth_line(Coef* x, int n, int odd0, bool reversible) {
     }
 }
 
+/*
+ * The tile buffer is 16 bit to save RAM: integers for 5/3, fixed point with
+ * 4 fraction bits for 9/7. The line being filtered uses full 32 bit values.
+ */
+static int16_t clamp16(int32_t v) {
+    return v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t)v;
+}
+
+static void coef_load(Coef* dst, int16_t v, bool reversible) {
+    if(reversible)
+        dst->i = v;
+    else
+        dst->f = (float)v * 0.0625f;
+}
+
+static int16_t coef_store(const Coef* src, bool reversible) {
+    if(reversible) return clamp16(src->i);
+    float f = src->f * 16.0f;
+    if(f > 32767.0f) f = 32767.0f;
+    if(f < -32768.0f) f = -32768.0f;
+    return (int16_t)(f < 0.0f ? f - 0.5f : f + 0.5f);
+}
+
 /* one level: buffer holds LL HL / LH HH of the w x h resolution */
 static void synth_level(
-    Coef* buf,
+    int16_t* buf,
     int stride,
     int w,
     int h,
@@ -902,24 +925,25 @@ static void synth_level(
     int ox = x0 & 1, oy = y0 & 1;
     int nl = (int)(cdivp(x0 + w, 1) - cdivp(x0, 1));
     for(int row = 0; row < h; row++) {
-        Coef* p = buf + (size_t)row * stride;
+        int16_t* p = buf + (size_t)row * stride;
         for(int k = 0; k < nl; k++)
-            x[2 * k + ox] = p[k];
+            coef_load(&x[2 * k + ox], p[k], reversible);
         for(int k = 0; k < w - nl; k++)
-            x[2 * k + 1 - ox] = p[nl + k];
+            coef_load(&x[2 * k + 1 - ox], p[nl + k], reversible);
         synth_line(x, w, ox, reversible);
-        memcpy(p, x, (size_t)w * sizeof(Coef));
+        for(int k = 0; k < w; k++)
+            p[k] = coef_store(&x[k], reversible);
     }
     int nlv = (int)(cdivp(y0 + h, 1) - cdivp(y0, 1));
     for(int col = 0; col < w; col++) {
-        Coef* p = buf + col;
+        int16_t* p = buf + col;
         for(int k = 0; k < nlv; k++)
-            x[2 * k + oy] = p[(size_t)k * stride];
+            coef_load(&x[2 * k + oy], p[(size_t)k * stride], reversible);
         for(int k = 0; k < h - nlv; k++)
-            x[2 * k + 1 - oy] = p[(size_t)(nlv + k) * stride];
+            coef_load(&x[2 * k + 1 - oy], p[(size_t)(nlv + k) * stride], reversible);
         synth_line(x, h, oy, reversible);
         for(int k = 0; k < h; k++)
-            p[(size_t)k * stride] = x[k];
+            p[(size_t)k * stride] = coef_store(&x[k], reversible);
     }
 }
 
@@ -1051,7 +1075,7 @@ static const char* tile_component(
     Res* res,
     const TileGeo* g,
     int top,
-    Coef* buf,
+    int16_t* buf,
     Coef* line,
     Block1* t,
     uint8_t* data) {
@@ -1059,7 +1083,9 @@ static const char* tile_component(
     const Quant* q = &pm->qcd[comp];
     int w = res[top].x1 - res[top].x0;
     int h = res[top].y1 - res[top].y0;
-    memset(buf, 0, (size_t)w * h * sizeof(Coef));
+    memset(buf, 0, (size_t)w * h * sizeof(int16_t));
+    /* very deep images are scaled down to fit into 16 bit */
+    int drop = d->prec[comp] > 12 ? d->prec[comp] - 12 : 0;
 
     for(int r = 0; r <= top; r++) {
         Res* rs = &res[r];
@@ -1125,17 +1151,19 @@ static const char* tile_component(
                     int ox = x0 - bb[0] + ((orient & 1) ? lw : 0);
                     int oy = y0 - bb[1] + ((orient & 2) ? lh : 0);
                     for(int y = 0; y < t->h; y++) {
-                        Coef* dst = buf + (size_t)(oy + y) * w + ox;
+                        int16_t* dst = buf + (size_t)(oy + y) * w + ox;
                         const uint8_t* f = &t->flags[(y + 1) * t->stride + 1];
                         const int32_t* m = &t->mag[y * t->w];
                         for(int x = 0; x < t->w; x++) {
                             int32_t v = m[x];
                             if(v && low > 0) v += (int32_t)1 << (low - 1);
                             if(f[x] & F_NEG) v = -v;
-                            if(c->reversible)
-                                dst[x].i = v;
-                            else
-                                dst[x].f = (float)v * step;
+                            if(c->reversible) {
+                                dst[x] = clamp16(v >> drop);
+                            } else {
+                                Coef value = {.f = (float)v * step * pow2f(-drop)};
+                                dst[x] = coef_store(&value, false);
+                            }
                         }
                     }
                 }
@@ -1255,9 +1283,9 @@ static const char* decode_tile(
             err = ERR_MEM;
             break;
         }
-        size_t bytes = (size_t)w * h * sizeof(Coef);
+        size_t bytes = (size_t)w * h * sizeof(int16_t);
         size_t line_bytes = (size_t)((w > h ? w : h) + 2 * EXTEND + 2) * sizeof(Coef);
-        Coef* buf = dec_alloc(d, bytes);
+        int16_t* buf = dec_alloc(d, bytes);
         Coef* line = dec_alloc(d, line_bytes);
         if(!buf || !line)
             err = ERR_MEM;
@@ -1269,8 +1297,9 @@ static const char* decode_tile(
             plan_component(d, c, pm->cod[c].levels, discard, &p);
             int weight = 256;
             if(comps == 7) weight = c == 0 ? 77 : c == 1 ? 150 : 29;
-            int shift = d->prec[c] - 8;
-            int32_t dc = d->sgnd[c] ? 0 : (int32_t)1 << (d->prec[c] - 1);
+            int prec = d->prec[c] > 12 ? 12 : d->prec[c];
+            int shift = prec - 8;
+            int32_t dc = d->sgnd[c] ? 0 : (int32_t)1 << (prec - 1);
             int32_t bias = d->sgnd[c] ? 128 : 0;
             /* source samples per output pixel, used for a 2x2 average */
             bool avg_x = p.rw >= 2 * out->w, avg_y = p.rh >= 2 * out->h;
@@ -1285,17 +1314,10 @@ static const char* decode_tile(
                     int32_t x2 = avg_x && sx + 1 < w ? sx + 1 : sx;
                     int32_t y2 = avg_y && sy + 1 < h ? sy + 1 : sy;
                     int32_t sum = 0;
-                    const Coef* s[4] = {
-                        &buf[(size_t)sy * w + sx],
-                        &buf[(size_t)sy * w + x2],
-                        &buf[(size_t)y2 * w + sx],
-                        &buf[(size_t)y2 * w + x2]};
-                    for(int k = 0; k < 4; k++) {
-                        float f = s[k]->f;
-                        sum += pm->cod[c].reversible ?
-                                   s[k]->i :
-                                   (int32_t)(f < 0.0f ? f - 0.5f : f + 0.5f);
-                    }
+                    sum = buf[(size_t)sy * w + sx] + buf[(size_t)sy * w + x2] +
+                          buf[(size_t)y2 * w + sx] + buf[(size_t)y2 * w + x2];
+                    /* 9/7 samples carry 4 fraction bits */
+                    if(!pm->cod[c].reversible) sum = (sum + 8) >> 4;
                     int32_t v = ((sum + 2) >> 2) + dc;
                     v = shift >= 0 ? v >> shift : v * (1 << -shift);
                     v += bias;
@@ -1316,8 +1338,12 @@ static const char* decode_tile(
     return err;
 }
 
-const char*
-    jp2_decode(const Jp2Io* io, uint16_t max_w, uint16_t max_h, size_t mem_limit, Jp2Image* out) {
+static const char* decode_image(
+    const Jp2Io* io,
+    uint16_t max_w,
+    uint16_t max_h,
+    size_t mem_limit,
+    Jp2Image* out) {
     memset(out, 0, sizeof(*out));
     if(mem_limit < sizeof(Dec) + sizeof(Block1) + 24000) return ERR_MEM;
     Dec* d = malloc(sizeof(Dec));
@@ -1337,10 +1363,6 @@ const char*
         out->full_w = w;
         out->full_h = h;
         uint32_t ow = w, oh = h;
-        if(mem_limit < 120000 && max_w > 128) {
-            max_w = 128;
-            max_h = 64;
-        }
         if(ow > max_w) {
             oh = (uint32_t)((uint64_t)oh * max_w / ow);
             ow = max_w;
@@ -1365,7 +1387,7 @@ const char*
         for(int k = 1; k <= levels; k++) {
             Plan p;
             plan_component(d, 0, levels, k, &p);
-            if(p.rw < out->w || p.rh < out->h) break;
+            if(p.rw * 4 < out->w * 3 || p.rh * 4 < out->h * 3) break;
             discard = k;
         }
         /* go lower if one tile would not fit into memory */
@@ -1374,7 +1396,7 @@ const char*
             uint32_t th = d->ytsiz < out->full_h ? d->ytsiz : out->full_h;
             tw = (tw >> discard) / d->dx[0] + 1;
             th = (th >> discard) / d->dy[0] + 1;
-            if((uint64_t)tw * th * sizeof(Coef) <= d->mem_left * 2 / 3) break;
+            if((uint64_t)tw * th * sizeof(int16_t) <= d->mem_left * 2 / 3) break;
             if(discard >= levels) {
                 err = ERR_MEM;
                 break;
@@ -1402,5 +1424,13 @@ const char*
         free(out->pix);
         out->pix = NULL;
     }
+    return err;
+}
+
+const char*
+    jp2_decode(const Jp2Io* io, uint16_t max_w, uint16_t max_h, size_t mem_limit, Jp2Image* out) {
+    const char* err = decode_image(io, max_w, max_h, mem_limit, out);
+    /* short of memory: try again with a screen sized result */
+    if(err == ERR_MEM && max_w > 128) err = decode_image(io, 128, 64, mem_limit, out);
     return err;
 }

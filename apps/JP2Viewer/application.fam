@@ -1,0 +1,13 @@
+App(
+    appid="jp2_viewer",
+    name="JP2 Viewer",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="jp2_viewer_app",
+    stack_size=6 * 1024,
+    fap_category="Media",
+    fap_icon="icon_10x10.png",
+    fap_author="Maksym Dudnyk",
+    fap_version="1.0",
+    fap_description="View JPEG 2000 pictures (.jp2) from the SD card with zoom, brightness and dithering.",
+    requires=["gui", "storage", "dialogs"],
+)

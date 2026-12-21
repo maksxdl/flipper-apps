@@ -1,0 +1,13 @@
+App(
+    appid="morse_course",
+    name="Morse Course",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="morse_course_app",
+    stack_size=4 * 1024,
+    fap_category="Tools",
+    fap_icon="icon_10x10.png",
+    fap_author="Maksym Dudnyk",
+    fap_version="1.0",
+    fap_description="Morse code from zero to phrases: 15 lessons, listening, keying, exams and weak letter review.",
+    requires=["gui", "storage"],
+)

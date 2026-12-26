@@ -1,19 +1,16 @@
 /*
  * SubHunter - Sub-GHz hopping scanner for Flipper Zero (Momentum firmware)
  *
- * Idea:
- *   - The radio hops through a list of frequencies (frequency hopping) and
- *     decodes any signal it catches on any of them. This gives the
- *     "listen to everything at once" feeling of a frequency analyzer,
- *     without a separate "find frequency -> read" step.
- *   - Every decoded signal is added to a list. You scroll the list, pick one,
- *     and get actions: Emulate now / Save to Sub-GHz / Back.
- *   - Saved signals are written as standard .sub files into /ext/subghz,
- *     so they also show up in the stock Sub-GHz app (Saved).
+ * Idea (works like the Frequency Analyzer, then reads at once):
+ *   - SCAN: the radio only measures RSSI on each frequency of the list, about
+ *     1 ms per frequency, so a full sweep takes roughly 15 ms.
+ *   - LOCK: as soon as one frequency is above the threshold, the radio jumps
+ *     there and starts decoding. It stays while the signal is on air.
+ *   - Every decoded signal is added to a list with actions:
+ *     Emulate now / Save to Sub-GHz / Back.
  *
- * Note: the CC1101 is a single radio and cannot truly receive on all
- * frequencies simultaneously. Hopping listens to each frequency briefly in
- * turn, so a very short remote press may be missed - hold the button a moment.
+ * Note: the CC1101 is a single radio. The first packet of a transmission can be
+ * lost while the sweep finds it; remotes repeat packets, so a later one is read.
  *
  * This file is written against the OFW/Momentum Sub-GHz library API. It is
  * provided untested (built on a machine without the device). A few lines may
@@ -51,15 +48,21 @@
 extern const SubGhzProtocolRegistry subghz_protocol_registry;
 
 #define SUBHUNTER_MAX_ITEMS 64
-#define SUBHUNTER_HOP_MS 300
+#define SUBHUNTER_SETTLE_US 700 /* time for RSSI to become valid after RX on */
+#define SUBHUNTER_HOLD_MS 600 /* stay this long after the signal disappears */
+#define SUBHUNTER_MAX_LOCK_MS 3000 /* do not stick to constant interference */
+#define SUBHUNTER_IGNORE_MS 2000 /* then skip that frequency for a while */
+#define SUBHUNTER_THRESHOLD_DEFAULT (-75)
+#define SUBHUNTER_THRESHOLD_MIN (-95)
+#define SUBHUNTER_THRESHOLD_MAX (-45)
+#define SUBHUNTER_NEIGHBOR_HZ 1500000
 #define SUBHUNTER_PRESET FuriHalSubGhzPresetOok650Async
 #define SUBHUNTER_PRESET_NAME "FuriHalSubGhzPresetOok650Async"
 #define SUBHUNTER_SAVE_DIR "/ext/subghz"
 #define TAG "SubHunter"
 
-/* Frequencies the scanner hops through.
- * Fewer entries = faster full sweep = fewer misses, but less coverage.
- * Trim this to the bands you actually use for faster scanning. */
+/* Frequencies the scanner sweeps.
+ * Fewer entries = faster full sweep, but less coverage. */
 static const uint32_t subhunter_hop_list[] = {
     300000000,
     303875000,
@@ -88,23 +91,12 @@ typedef struct {
     uint32_t frequency; /* frequency it was caught on */
 } SubHunterItem;
 
-typedef enum {
-    SubHunterEventInput,
-    SubHunterEventHop,
-} SubHunterEventType;
-
-typedef struct {
-    SubHunterEventType type;
-    InputEvent input;
-} SubHunterEvent;
-
 typedef struct {
     /* GUI */
     Gui* gui;
     ViewPort* view_port;
-    FuriMessageQueue* queue;
+    FuriMessageQueue* queue; /* InputEvent */
     FuriMutex* mutex;
-    FuriTimer* timer;
     NotificationApp* notifications;
 
     /* Sub-GHz */
@@ -116,9 +108,14 @@ typedef struct {
 
     /* scan state */
     bool rx_running;
-    size_t hop_index;
-    uint32_t current_freq;
+    bool locked; /* true: decoding on current_freq */
+    uint32_t current_freq; /* locked or last caught frequency */
     float rssi;
+    int threshold;
+    uint32_t lock_tick;
+    uint32_t signal_tick;
+    uint32_t ignore_freq;
+    uint32_t ignore_tick;
 
     /* captured signals */
     SubHunterItem items[SUBHUNTER_MAX_ITEMS];
@@ -163,39 +160,102 @@ static void subhunter_sanitize(const char* in, char* out, size_t out_size) {
 
 /* ---------- radio control (scan) ---------- */
 
-static void subhunter_radio_rx_at(SubHunter* app, uint32_t freq) {
-    subghz_devices_reset(app->device);
+/* Tune, switch to RX and read RSSI. No decoder here, so it is fast. */
+static float subhunter_probe(SubHunter* app, uint32_t freq) {
     subghz_devices_idle(app->device);
-    subghz_devices_load_preset(app->device, SUBHUNTER_PRESET, NULL);
-    app->current_freq = freq;
     subghz_devices_set_frequency(app->device, freq);
+    subghz_devices_flush_rx(app->device);
+    subghz_devices_set_rx(app->device);
+    furi_delay_us(SUBHUNTER_SETTLE_US);
+    return subghz_devices_get_rssi(app->device);
+}
+
+static void subhunter_lock(SubHunter* app, uint32_t freq) {
+    subghz_devices_idle(app->device);
+    subghz_devices_set_frequency(app->device, freq);
+    app->current_freq = freq;
+    subghz_receiver_reset(app->receiver);
     subghz_worker_start(app->worker);
     subghz_devices_start_async_rx(app->device, subghz_worker_rx_callback, app->worker);
-    app->rx_running = true;
+    app->locked = true;
+    app->lock_tick = app->signal_tick = furi_get_tick();
+}
+
+static void subhunter_unlock(SubHunter* app) {
+    if(!app->locked) return;
+    subghz_devices_stop_async_rx(app->device);
+    subghz_worker_stop(app->worker);
+    subghz_devices_idle(app->device);
+    app->locked = false;
+}
+
+/* One pass over the list. Returns as soon as something is found. */
+static void subhunter_sweep(SubHunter* app) {
+    float best = -127.0f;
+
+    for(size_t i = 0; i < SUBHUNTER_HOP_COUNT; i++) {
+        uint32_t freq = subhunter_hop_list[i];
+        if(freq == app->ignore_freq &&
+           furi_get_tick() - app->ignore_tick < furi_ms_to_ticks(SUBHUNTER_IGNORE_MS)) {
+            continue;
+        }
+        if(!subghz_devices_is_frequency_valid(app->device, freq)) continue;
+
+        float rssi = subhunter_probe(app, freq);
+        if(rssi > best) best = rssi;
+        if(rssi <= (float)app->threshold) continue;
+
+        /* The 650 kHz filter also hears close neighbours (433.42 / 433.92 /
+         * 434.42), so take the strongest one around the hit. */
+        uint32_t found = freq;
+        for(size_t j = 0; j < SUBHUNTER_HOP_COUNT; j++) {
+            uint32_t other = subhunter_hop_list[j];
+            uint32_t diff = other > freq ? other - freq : freq - other;
+            if(j == i || diff > SUBHUNTER_NEIGHBOR_HZ) continue;
+            float other_rssi = subhunter_probe(app, other);
+            if(other_rssi > rssi) {
+                rssi = other_rssi;
+                found = other;
+            }
+        }
+
+        app->rssi = rssi;
+        subhunter_lock(app, found);
+        return;
+    }
+
+    app->rssi = best;
+}
+
+/* While locked: keep reading as long as the signal is on air. */
+static void subhunter_lock_tick(SubHunter* app) {
+    uint32_t now = furi_get_tick();
+    app->rssi = subghz_devices_get_rssi(app->device);
+    if(app->rssi > (float)app->threshold) app->signal_tick = now;
+
+    if(now - app->signal_tick > furi_ms_to_ticks(SUBHUNTER_HOLD_MS)) {
+        subhunter_unlock(app);
+    } else if(now - app->lock_tick > furi_ms_to_ticks(SUBHUNTER_MAX_LOCK_MS)) {
+        app->ignore_freq = app->current_freq;
+        app->ignore_tick = now;
+        subhunter_unlock(app);
+    }
 }
 
 static void subhunter_rx_start(SubHunter* app) {
     if(app->rx_running) return;
-    subghz_receiver_reset(app->receiver);
-    subhunter_radio_rx_at(app, subhunter_hop_list[app->hop_index]);
+    subghz_devices_reset(app->device);
+    subghz_devices_idle(app->device);
+    subghz_devices_load_preset(app->device, SUBHUNTER_PRESET, NULL);
+    app->rx_running = true;
 }
 
 static void subhunter_rx_stop(SubHunter* app) {
     if(!app->rx_running) return;
-    subghz_devices_stop_async_rx(app->device);
-    subghz_worker_stop(app->worker);
+    subhunter_unlock(app);
     subghz_devices_idle(app->device);
     subghz_devices_sleep(app->device);
     app->rx_running = false;
-}
-
-static void subhunter_hop(SubHunter* app) {
-    if(!app->rx_running) return;
-    subghz_devices_stop_async_rx(app->device);
-    subghz_worker_stop(app->worker);
-    subghz_receiver_reset(app->receiver);
-    app->hop_index = (app->hop_index + 1) % SUBHUNTER_HOP_COUNT;
-    subhunter_radio_rx_at(app, subhunter_hop_list[app->hop_index]);
 }
 
 /* ---------- receiver callback (worker thread) ---------- */
@@ -357,6 +417,11 @@ static void subhunter_draw_scan(Canvas* canvas, SubHunter* app) {
     canvas_set_font(canvas, FontBigNumbers);
     subhunter_draw_freq(canvas, app->current_freq, 56, 30);
     canvas_set_font(canvas, FontSecondary);
+    char thr[12];
+    snprintf(thr, sizeof(thr), "%d dBm", app->threshold);
+    canvas_draw_str_aligned(canvas, 126, 10, AlignRight, AlignBottom, thr);
+    canvas_draw_str_aligned(
+        canvas, 72, 10, AlignCenter, AlignBottom, app->locked ? "READ" : "scan");
     canvas_draw_str(canvas, 104, 33, "MHz");
 
     /* RSSI bar: map roughly -90 dBm (empty) .. -55 dBm (full) */
@@ -469,28 +534,19 @@ static void subhunter_draw_callback(Canvas* canvas, void* ctx) {
     furi_mutex_release(app->mutex);
 }
 
-/* ---------- input / timer ---------- */
+/* ---------- input ---------- */
 
 static void subhunter_input_callback(InputEvent* input, void* ctx) {
     SubHunter* app = ctx;
-    SubHunterEvent e = {.type = SubHunterEventInput, .input = *input};
-    furi_message_queue_put(app->queue, &e, FuriWaitForever);
-}
-
-static void subhunter_timer_callback(void* ctx) {
-    SubHunter* app = ctx;
-    SubHunterEvent e = {.type = SubHunterEventHop};
-    furi_message_queue_put(app->queue, &e, 0);
+    furi_message_queue_put(app->queue, input, FuriWaitForever);
 }
 
 static void subhunter_enter_scan(SubHunter* app) {
     app->state = SubHunterStateScan;
     subhunter_rx_start(app);
-    furi_timer_start(app->timer, furi_ms_to_ticks(SUBHUNTER_HOP_MS));
 }
 
 static void subhunter_leave_scan(SubHunter* app) {
-    furi_timer_stop(app->timer);
     subhunter_rx_stop(app);
 }
 
@@ -506,6 +562,10 @@ static void subhunter_handle_input(SubHunter* app, InputEvent* input) {
             app->list_index = 0;
         } else if(press && input->key == InputKeyBack) {
             app->running = false;
+        } else if(nav && input->key == InputKeyLeft) {
+            if(app->threshold > SUBHUNTER_THRESHOLD_MIN) app->threshold -= 5;
+        } else if(nav && input->key == InputKeyRight) {
+            if(app->threshold < SUBHUNTER_THRESHOLD_MAX) app->threshold += 5;
         }
         break;
 
@@ -554,12 +614,14 @@ static SubHunter* subhunter_alloc(void) {
     SubHunter* app = malloc(sizeof(SubHunter));
     memset(app, 0, sizeof(SubHunter));
 
-    app->queue = furi_message_queue_alloc(16, sizeof(SubHunterEvent));
+    app->queue = furi_message_queue_alloc(16, sizeof(InputEvent));
     app->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
     app->status = furi_string_alloc();
     app->preset.name = furi_string_alloc_set(SUBHUNTER_PRESET_NAME);
     app->running = true;
     app->state = SubHunterStateScan;
+    app->threshold = SUBHUNTER_THRESHOLD_DEFAULT;
+    app->rssi = -127.0f;
 
     /* Sub-GHz radio device (internal CC1101) via the devices API */
     subghz_devices_init();
@@ -594,8 +656,6 @@ static SubHunter* subhunter_alloc(void) {
     gui_add_view_port(app->gui, app->view_port, GuiLayerFullscreen);
     app->notifications = furi_record_open(RECORD_NOTIFICATION);
 
-    app->timer = furi_timer_alloc(subhunter_timer_callback, FuriTimerTypePeriodic, app);
-
     return app;
 }
 
@@ -605,8 +665,6 @@ static void subhunter_free(SubHunter* app) {
     subghz_devices_sleep(app->device);
     subghz_devices_end(app->device);
     subghz_devices_deinit();
-
-    furi_timer_free(app->timer);
 
     gui_remove_view_port(app->gui, app->view_port);
     view_port_free(app->view_port);
@@ -641,23 +699,36 @@ int32_t sub_hunter_app(void* p) {
     /* NOTE on locking: app->mutex guards only the captured-items list, and is
      * taken inside the rx callback (worker thread) and inside the draw callback
      * (gui thread). The main loop must NOT hold it while stopping the worker
-     * (hop / leave_scan join the worker thread, which may be waiting on the
+     * (unlock / leave_scan join the worker thread, which may be waiting on the
      * mutex inside the rx callback - holding it here would deadlock). While in
      * List/Actions the radio is stopped, so item reads here are race-free. */
-    SubHunterEvent event;
+    InputEvent input;
+    uint32_t draw_tick = 0;
     while(app->running) {
-        if(furi_message_queue_get(app->queue, &event, FuriWaitForever) != FuriStatusOk) continue;
+        bool scanning = app->state == SubHunterStateScan;
+        bool was_locked = app->locked;
 
-        if(event.type == SubHunterEventHop) {
-            if(app->state == SubHunterStateScan && app->rx_running) {
-                app->rssi = subghz_devices_get_rssi(app->device);
-                subhunter_hop(app);
+        if(scanning) {
+            if(app->locked) {
+                subhunter_lock_tick(app);
+            } else {
+                subhunter_sweep(app);
             }
-        } else if(event.type == SubHunterEventInput) {
-            subhunter_handle_input(app, &event.input);
         }
 
-        view_port_update(app->view_port);
+        /* short waits while scanning, sleep while in the list */
+        uint32_t wait = !scanning ? FuriWaitForever : (app->locked ? furi_ms_to_ticks(10) : 1);
+        bool redraw = false;
+        if(furi_message_queue_get(app->queue, &input, wait) == FuriStatusOk) {
+            subhunter_handle_input(app, &input);
+            redraw = true;
+        }
+
+        uint32_t now = furi_get_tick();
+        if(redraw || was_locked != app->locked || now - draw_tick >= furi_ms_to_ticks(100)) {
+            draw_tick = now;
+            view_port_update(app->view_port);
+        }
     }
 
     subhunter_free(app);

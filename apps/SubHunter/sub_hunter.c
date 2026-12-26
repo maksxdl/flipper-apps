@@ -55,7 +55,6 @@ extern const SubGhzProtocolRegistry subghz_protocol_registry;
 #define SUBHUNTER_THRESHOLD_DEFAULT (-75)
 #define SUBHUNTER_THRESHOLD_MIN (-95)
 #define SUBHUNTER_THRESHOLD_MAX (-45)
-#define SUBHUNTER_NEIGHBOR_HZ 1500000
 #define SUBHUNTER_PRESET FuriHalSubGhzPresetOok650Async
 #define SUBHUNTER_PRESET_NAME "FuriHalSubGhzPresetOok650Async"
 #define SUBHUNTER_SAVE_DIR "/ext/subghz"
@@ -205,22 +204,13 @@ static void subhunter_sweep(SubHunter* app) {
         if(rssi > best) best = rssi;
         if(rssi <= (float)app->threshold) continue;
 
-        /* The 650 kHz filter also hears close neighbours (433.42 / 433.92 /
-         * 434.42), so take the strongest one around the hit. */
-        uint32_t found = freq;
-        for(size_t j = 0; j < SUBHUNTER_HOP_COUNT; j++) {
-            uint32_t other = subhunter_hop_list[j];
-            uint32_t diff = other > freq ? other - freq : freq - other;
-            if(j == i || diff > SUBHUNTER_NEIGHBOR_HZ) continue;
-            float other_rssi = subhunter_probe(app, other);
-            if(other_rssi > rssi) {
-                rssi = other_rssi;
-                found = other;
-            }
-        }
-
+        /* Lock right away: every extra microsecond here can be the end of a
+         * short remote press. The 650 kHz filter is wide enough to still
+         * decode a signal that sits a bit off this exact frequency, so there
+         * is no need to hunt for a better neighbour first (that used to cost
+         * a second probe, and with it, part of the packet). */
         app->rssi = rssi;
-        subhunter_lock(app, found);
+        subhunter_lock(app, freq);
         return;
     }
 

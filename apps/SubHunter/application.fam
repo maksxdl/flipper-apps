@@ -7,7 +7,7 @@ App(
     fap_category="Sub-GHz",
     fap_icon="icon_10x10.png",
     fap_author="Maksym Dudnyk",
-    fap_version="2.0",
+    fap_version="2.1",
     fap_description="Finds the active frequency, jumps to it and reads. Scroll the list, save or emulate.",
     requires=["gui"],
 )

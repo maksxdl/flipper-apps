@@ -56,7 +56,14 @@ extern const SubGhzProtocolRegistry subghz_protocol_registry;
 #define SUBHUNTER_THRESHOLD_MIN (-95)
 #define SUBHUNTER_THRESHOLD_MAX (-45)
 #define SUBHUNTER_PRESET FuriHalSubGhzPresetOok650Async
-#define SUBHUNTER_PRESET_NAME "FuriHalSubGhzPresetOok650Async"
+/* The short alias subghz_block_generic_get_preset_name() maps to the real
+ * preset when it writes the "Preset" line of a saved file. The full name
+ * ("FuriHalSubGhzPresetOok650Async") is not one of the names it recognizes,
+ * so it used to fall back to "FuriHalSubGhzPresetCustom" with no register
+ * table - a file like that loads fine inside SubHunter (which never reads
+ * Preset back) but is invalid everywhere else, the stock Sub-GHz file
+ * browser included. */
+#define SUBHUNTER_PRESET_NAME "AM650"
 #define SUBHUNTER_SAVE_DIR "/ext/subghz"
 #define TAG "SubHunter"
 

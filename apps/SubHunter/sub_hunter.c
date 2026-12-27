@@ -314,6 +314,10 @@ static void subhunter_emulate(SubHunter* app, SubHunterItem* item) {
     Stream* stream = flipper_format_get_raw_stream(ff);
     stream_clean(stream);
     stream_write_cstring(stream, furi_string_get_cstr(item->sub));
+    /* Writing left the stream positioned after the text just written, so a
+     * read right after it finds nothing and "Protocol" never matches -
+     * rewind to the start first. */
+    flipper_format_rewind(ff);
 
     FuriString* proto = furi_string_alloc();
     bool ok = false;

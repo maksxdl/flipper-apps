@@ -265,15 +265,14 @@ static void
     SubGhzProtocolStatus st = subghz_protocol_decoder_base_serialize(decoder, ff, &app->preset);
 
     if(st == SubGhzProtocolStatusOk) {
-        FuriString* content = furi_string_alloc();
-        Stream* stream = flipper_format_get_raw_stream(ff);
-        subhunter_stream_to_string(stream, content);
-
+        /* subghz_protocol_decoder_base_serialize() already wrote the
+         * "Filetype: ..." / "Version: 1" header into ff itself (via
+         * subghz_block_generic_serialize_common), together with Frequency,
+         * Preset and Protocol. Just take the stream as-is - prepending our
+         * own header here used to duplicate it and break parsing. */
         FuriString* full = furi_string_alloc();
-        furi_string_printf(
-            full,
-            "Filetype: Flipper SubGhz Key File\nVersion: 1\n%s",
-            furi_string_get_cstr(content));
+        Stream* stream = flipper_format_get_raw_stream(ff);
+        subhunter_stream_to_string(stream, full);
 
         furi_mutex_acquire(app->mutex, FuriWaitForever);
 
@@ -302,7 +301,6 @@ static void
 
         furi_mutex_release(app->mutex);
         furi_string_free(full);
-        furi_string_free(content);
     }
 
     flipper_format_free(ff);

@@ -51,7 +51,8 @@ extern const SubGhzProtocolRegistry subghz_protocol_registry;
 #define SUBHUNTER_SETTLE_US 700 /* time for RSSI to become valid after RX on */
 #define SUBHUNTER_HOLD_MS 600 /* stay this long after the signal disappears */
 #define SUBHUNTER_MAX_LOCK_MS 3000 /* do not stick to constant interference */
-#define SUBHUNTER_IGNORE_MS 2000 /* then skip that frequency for a while */
+#define SUBHUNTER_IGNORE_MS 4000 /* then skip that frequency for a while */
+#define SUBHUNTER_IGNORE_SLOTS 4 /* remembers this many noisy frequencies at once */
 #define SUBHUNTER_THRESHOLD_DEFAULT (-75)
 #define SUBHUNTER_THRESHOLD_MIN (-95)
 #define SUBHUNTER_THRESHOLD_MAX (-45)
@@ -120,8 +121,12 @@ typedef struct {
     int threshold;
     uint32_t lock_tick;
     uint32_t signal_tick;
-    uint32_t ignore_freq;
-    uint32_t ignore_tick;
+    /* small ring of recently-ignored frequencies: a single slot used to
+     * bounce between a noisy frequency and its noisy neighbours once each
+     * was ignored in turn - this remembers a handful at once. */
+    uint32_t ignore_freq[SUBHUNTER_IGNORE_SLOTS];
+    uint32_t ignore_tick[SUBHUNTER_IGNORE_SLOTS];
+    size_t ignore_next;
 
     /* captured signals */
     SubHunterItem items[SUBHUNTER_MAX_ITEMS];
@@ -195,16 +200,30 @@ static void subhunter_unlock(SubHunter* app) {
     app->locked = false;
 }
 
+static bool subhunter_is_ignored(SubHunter* app, uint32_t freq) {
+    uint32_t now = furi_get_tick();
+    for(size_t i = 0; i < SUBHUNTER_IGNORE_SLOTS; i++) {
+        if(app->ignore_freq[i] == freq &&
+           now - app->ignore_tick[i] < furi_ms_to_ticks(SUBHUNTER_IGNORE_MS)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void subhunter_ignore_add(SubHunter* app, uint32_t freq) {
+    app->ignore_freq[app->ignore_next] = freq;
+    app->ignore_tick[app->ignore_next] = furi_get_tick();
+    app->ignore_next = (app->ignore_next + 1) % SUBHUNTER_IGNORE_SLOTS;
+}
+
 /* One pass over the list. Returns as soon as something is found. */
 static void subhunter_sweep(SubHunter* app) {
     float best = -127.0f;
 
     for(size_t i = 0; i < SUBHUNTER_HOP_COUNT; i++) {
         uint32_t freq = subhunter_hop_list[i];
-        if(freq == app->ignore_freq &&
-           furi_get_tick() - app->ignore_tick < furi_ms_to_ticks(SUBHUNTER_IGNORE_MS)) {
-            continue;
-        }
+        if(subhunter_is_ignored(app, freq)) continue;
         if(!subghz_devices_is_frequency_valid(app->device, freq)) continue;
 
         float rssi = subhunter_probe(app, freq);
@@ -233,10 +252,19 @@ static void subhunter_lock_tick(SubHunter* app) {
     if(now - app->signal_tick > furi_ms_to_ticks(SUBHUNTER_HOLD_MS)) {
         subhunter_unlock(app);
     } else if(now - app->lock_tick > furi_ms_to_ticks(SUBHUNTER_MAX_LOCK_MS)) {
-        app->ignore_freq = app->current_freq;
-        app->ignore_tick = now;
+        /* Held this long without ever dropping below the threshold - this is
+         * a steady noise source, not a remote press, so give up on it and
+         * come back to it only after SUBHUNTER_IGNORE_MS. */
+        subhunter_ignore_add(app, app->current_freq);
         subhunter_unlock(app);
     }
+}
+
+/* Manual version of the same give-up, for "this is clearly noise, move on
+ * now" instead of waiting out SUBHUNTER_MAX_LOCK_MS. */
+static void subhunter_force_reset(SubHunter* app) {
+    if(app->locked) subhunter_ignore_add(app, app->current_freq);
+    subhunter_unlock(app);
 }
 
 static void subhunter_rx_start(SubHunter* app) {
@@ -435,7 +463,12 @@ static void subhunter_draw_scan(Canvas* canvas, SubHunter* app) {
     snprintf(buf, sizeof(buf), "Found: %u", (unsigned)app->item_count);
     canvas_set_font(canvas, FontSecondary);
     canvas_draw_str(canvas, 2, 62, buf);
-    canvas_draw_str_aligned(canvas, 126, 62, AlignRight, AlignBottom, "OK: list");
+    if(app->locked) {
+        /* only useful while stuck reading a frequency, so only shown then */
+        canvas_draw_str_aligned(canvas, 126, 62, AlignRight, AlignBottom, "OK:list V:skip");
+    } else {
+        canvas_draw_str_aligned(canvas, 126, 62, AlignRight, AlignBottom, "OK: list");
+    }
 }
 
 static void subhunter_draw_list(Canvas* canvas, SubHunter* app) {
@@ -565,6 +598,10 @@ static void subhunter_handle_input(SubHunter* app, InputEvent* input) {
             if(app->threshold > SUBHUNTER_THRESHOLD_MIN) app->threshold -= 5;
         } else if(nav && input->key == InputKeyRight) {
             if(app->threshold < SUBHUNTER_THRESHOLD_MAX) app->threshold += 5;
+        } else if(press && input->key == InputKeyDown) {
+            /* "this is just noise, move on" - skip the current frequency
+             * right now instead of waiting out SUBHUNTER_MAX_LOCK_MS. */
+            subhunter_force_reset(app);
         }
         break;
 

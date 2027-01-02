@@ -22,6 +22,7 @@
 #include <furi_hal.h>
 #include <furi_hal_subghz.h>
 #include <furi_hal_rtc.h>
+#include <datetime/datetime.h>
 
 #include <gui/gui.h>
 #include <gui/view_port.h>
@@ -95,7 +96,11 @@ typedef enum {
 typedef struct {
     FuriString* name; /* protocol name, for the list label */
     FuriString* sub; /* full .sub file text (header + serialized key) */
+    FuriString* sig; /* "Protocol Key" dedup signature, frequency left out:
+                       * the same button can get locked on slightly
+                       * different hop-list frequencies between presses */
     uint32_t frequency; /* frequency it was caught on */
+    uint32_t timestamp; /* furi_hal_rtc_get_timestamp() at capture */
 } SubHunterItem;
 
 typedef struct {
@@ -309,13 +314,36 @@ static void
         Stream* stream = flipper_format_get_raw_stream(ff);
         subhunter_stream_to_string(stream, full);
 
+        /* Build a dedup signature from Protocol + Key (+ Bit, to tell apart
+         * two protocols that happen to share a key width), deliberately
+         * leaving Frequency out of it: the same remote button can get
+         * locked on slightly different neighbouring hop-list frequencies
+         * between presses, which used to defeat exact-text dedup. */
+        FuriString* sig = furi_string_alloc();
+        FuriString* tmp = furi_string_alloc();
+        flipper_format_rewind(ff);
+        if(flipper_format_read_string(ff, "Protocol", tmp)) {
+            furi_string_cat(sig, tmp);
+        }
+        flipper_format_rewind(ff);
+        if(flipper_format_read_string(ff, "Bit", tmp)) {
+            furi_string_cat(sig, " ");
+            furi_string_cat(sig, tmp);
+        }
+        flipper_format_rewind(ff);
+        if(flipper_format_read_string(ff, "Key", tmp)) {
+            furi_string_cat(sig, " ");
+            furi_string_cat(sig, tmp);
+        }
+        furi_string_free(tmp);
+
         furi_mutex_acquire(app->mutex, FuriWaitForever);
 
-        /* dedup: skip if an identical capture already exists
+        /* dedup: skip if the same protocol+key already exists
          * (held static remotes repeat; rolling codes differ each press) */
         bool duplicate = false;
         for(size_t i = 0; i < app->item_count; i++) {
-            if(furi_string_equal(app->items[i].sub, full)) {
+            if(furi_string_equal(app->items[i].sig, sig)) {
                 duplicate = true;
                 break;
             }
@@ -327,7 +355,9 @@ static void
                 (decoder->protocol && decoder->protocol->name) ? decoder->protocol->name : "Unknown";
             item->name = furi_string_alloc_set_str(pname);
             item->sub = furi_string_alloc_set(full);
+            item->sig = furi_string_alloc_set(sig);
             item->frequency = app->current_freq;
+            item->timestamp = furi_hal_rtc_get_timestamp();
             app->item_count++;
             if(app->notifications) {
                 notification_message(app->notifications, &sequence_blink_green_10);
@@ -336,6 +366,7 @@ static void
 
         furi_mutex_release(app->mutex);
         furi_string_free(full);
+        furi_string_free(sig);
     }
 
     flipper_format_free(ff);
@@ -501,13 +532,17 @@ static void subhunter_draw_list(Canvas* canvas, SubHunter* app) {
             canvas_set_color(canvas, ColorWhite);
         }
         uint32_t f = app->items[idx].frequency;
+        DateTime dt;
+        datetime_timestamp_to_datetime(app->items[idx].timestamp, &dt);
         snprintf(
             buf,
             sizeof(buf),
-            "%s  %lu.%02lu",
+            "%s %lu.%02lu %02u:%02u",
             furi_string_get_cstr(app->items[idx].name),
             (unsigned long)(f / 1000000UL),
-            (unsigned long)((f % 1000000UL) / 10000UL));
+            (unsigned long)((f % 1000000UL) / 10000UL),
+            dt.hour,
+            dt.minute);
         canvas_draw_str(canvas, 3, y + 9, buf);
         if(sel) canvas_set_color(canvas, ColorBlack);
     }
@@ -541,6 +576,11 @@ static void subhunter_draw_actions(Canvas* canvas, SubHunter* app) {
         canvas_draw_str(canvas, 4, y + 9, labels[i]);
         if(sel) canvas_set_color(canvas, ColorBlack);
     }
+
+    DateTime dt;
+    datetime_timestamp_to_datetime(item->timestamp, &dt);
+    snprintf(buf, sizeof(buf), "caught %02u:%02u:%02u", dt.hour, dt.minute, dt.second);
+    canvas_draw_str(canvas, 2, 62, buf);
 
     if(!furi_string_empty(app->status)) {
         canvas_draw_str_aligned(
@@ -714,6 +754,7 @@ static void subhunter_free(SubHunter* app) {
     for(size_t i = 0; i < app->item_count; i++) {
         furi_string_free(app->items[i].name);
         furi_string_free(app->items[i].sub);
+        furi_string_free(app->items[i].sig);
     }
 
     furi_string_free(app->preset.name);
